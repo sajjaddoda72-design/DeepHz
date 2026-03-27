@@ -1,4 +1,6 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
+// @ts-expect-error lamejs has no type declarations
+import lamejs from 'lamejs';
 
 // ====================================================================
 // PROCEDURAL AUDIO ENGINE (STANDALONE FUNCTIONS FOR RUNTIME & OFFLINE)
@@ -255,17 +257,25 @@ const setupProceduralNature = (ctx: AudioContext | OfflineAudioContext, type: st
 
 
 // ====================================================================
-// WAV EXPORTER LOGIC
+// WAV EXPORTER LOGIC (stereo-aware)
 // ====================================================================
 
-const encodeWAV = (samples: Float32Array, sampleRate: number) => {
-  const buffer = new ArrayBuffer(44 + samples.length * 2);
+const encodeWAV = (audioBuffer: AudioBuffer) => {
+  const numChannels = audioBuffer.numberOfChannels;
+  const sampleRate = audioBuffer.sampleRate;
+  const length = audioBuffer.length;
+  const totalSamples = length * numChannels;
+  const buffer = new ArrayBuffer(44 + totalSamples * 2);
   const view = new DataView(buffer);
+
+  const bytesPerSample = 2;
+  const blockAlign = numChannels * bytesPerSample;
+  const byteRate = sampleRate * blockAlign;
 
   /* RIFF identifier */
   writeString(view, 0, 'RIFF');
   /* file length */
-  view.setUint32(4, 36 + samples.length * 2, true);
+  view.setUint32(4, 36 + totalSamples * 2, true);
   /* RIFF type */
   writeString(view, 8, 'WAVE');
   /* format chunk identifier */
@@ -275,25 +285,33 @@ const encodeWAV = (samples: Float32Array, sampleRate: number) => {
   /* sample format (raw) */
   view.setUint16(20, 1, true);
   /* channel count */
-  view.setUint16(22, 1, true); // Mono
+  view.setUint16(22, numChannels, true);
   /* sample rate */
   view.setUint32(24, sampleRate, true);
-  /* byte rate (sample rate * block align) */
-  view.setUint32(28, sampleRate * 2, true);
-  /* block align (channel count * bytes per sample) */
-  view.setUint16(32, 2, true);
+  /* byte rate */
+  view.setUint32(28, byteRate, true);
+  /* block align */
+  view.setUint16(32, blockAlign, true);
   /* bits per sample */
   view.setUint16(34, 16, true);
   /* data chunk identifier */
   writeString(view, 36, 'data');
   /* data chunk length */
-  view.setUint32(40, samples.length * 2, true);
+  view.setUint32(40, totalSamples * 2, true);
 
-  // Write samples
-  const offset = 44;
-  for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  // Interleave channels and write samples
+  const channels: Float32Array[] = [];
+  for (let ch = 0; ch < numChannels; ch++) {
+    channels.push(audioBuffer.getChannelData(ch));
+  }
+
+  let offset = 44;
+  for (let i = 0; i < length; i++) {
+    for (let ch = 0; ch < numChannels; ch++) {
+      const s = Math.max(-1, Math.min(1, channels[ch][i]));
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      offset += 2;
+    }
   }
 
   return buffer;
@@ -464,6 +482,7 @@ export default function App() {
 
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = 0.85;
     analyser.connect(ctx.destination);
     masterAnalyserRef.current = analyser;
 
@@ -536,13 +555,7 @@ export default function App() {
     pinkNoiseNodeRef.current._gain = pinkGain;
     brownNoiseNodeRef.current._gain = brownGain;
 
-    // PROCEDURAL NATURE Setup
-    const keys = Object.keys(natureStates);
-    keys.forEach((key) => {
-      const { gain, source, filter, lfo } = setupProceduralNature(ctx, key);
-      gain.connect(noiseMaster);
-      natureNodesRef.current[key] = { gain, source, filter, lfo };
-    });
+    // Nature nodes are lazy-initialized on first activation (see sync effect)
   };
 
   // Sync Audio Settings when React state changes
@@ -618,7 +631,16 @@ export default function App() {
 
     Object.keys(natureStates).forEach((key) => {
       const state = natureStates[key as keyof typeof natureStates];
-      const node = natureNodesRef.current[key];
+      let node = natureNodesRef.current[key];
+
+      // Lazy-init: create the nature node only when first activated
+      if (state.active && !node && audioCtxRef.current && natureMasterGainRef.current) {
+        const { gain, source, filter, lfo } = setupProceduralNature(audioCtxRef.current, key);
+        gain.connect(natureMasterGainRef.current);
+        natureNodesRef.current[key] = { gain, source, filter, lfo };
+        node = natureNodesRef.current[key];
+      }
+
       if (node && node.gain) {
         node.gain.gain.value = state.active ? state.vol : 0;
       }
@@ -626,7 +648,7 @@ export default function App() {
 
   }, [naturePlaying, noiseVol, natureStates]);
 
-  // Visualizer Animation Loop
+  // Visualizer Animation Loop (enhanced with gradient, glow, mirrored wave)
   useEffect(() => {
     let animationId: number;
     const canvas = canvasRef.current;
@@ -636,121 +658,155 @@ export default function App() {
 
     const dataArray = new Uint8Array(2048);
 
-    const draw = () => {
+    const draw = (timestamp: number) => {
       animationId = requestAnimationFrame(draw);
       
       const width = canvas.width = canvas.clientWidth;
       const height = canvas.height = canvas.clientHeight;
 
-      if (!ctx) return;
+      ctx.fillStyle = 'rgba(10, 10, 15, 0.4)';
+      ctx.fillRect(0, 0, width, height);
+
+      // Create gradient stroke
+      const gradient = ctx.createLinearGradient(0, 0, width, 0);
+      gradient.addColorStop(0, '#6ee7b7');
+      gradient.addColorStop(0.5, '#10b981');
+      gradient.addColorStop(1, '#6ee7b7');
+
+      // Glow effect
+      ctx.shadowColor = '#10b981';
+      ctx.shadowBlur = 8;
 
       if (masterAnalyserRef.current && (freqPlaying || naturePlaying)) {
         masterAnalyserRef.current.getByteTimeDomainData(dataArray);
-        
-        ctx.fillStyle = 'rgba(10, 10, 15, 0.4)';
-        ctx.fillRect(0, 0, width, height);
-
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = '#10b981'; // Emerald Green
-        ctx.beginPath();
-
         const bufferLength = masterAnalyserRef.current.frequencyBinCount;
         const sliceWidth = width / bufferLength;
-        let x = 0;
 
+        // Primary waveform
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = gradient;
+        ctx.beginPath();
+        let x = 0;
         for (let i = 0; i < bufferLength; i++) {
           const v = dataArray[i] / 128.0;
           const y = (v * height) / 2;
-
-          if (i === 0) {
-            ctx.moveTo(x, y);
-          } else {
-            ctx.lineTo(x, y);
-          }
-
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
           x += sliceWidth;
         }
-
         ctx.lineTo(width, height / 2);
         ctx.stroke();
-      } else {
-        // Draw standard idle wave
-        ctx.fillStyle = 'rgba(10, 10, 15, 0.4)';
-        ctx.fillRect(0, 0, width, height);
 
+        // Secondary mirrored wave (faint, below center)
+        ctx.shadowBlur = 0;
         ctx.lineWidth = 1;
-        ctx.strokeStyle = '#10b98180'; 
+        ctx.globalAlpha = 0.2;
+        ctx.strokeStyle = gradient;
         ctx.beginPath();
-        
-        const freq = 2;
-        const speed = Date.now() / 200;
+        x = 0;
+        for (let i = 0; i < bufferLength; i++) {
+          const v = dataArray[i] / 128.0;
+          const deviation = (v * height) / 2 - height / 2;
+          const y = height / 2 - deviation; // mirror
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+          x += sliceWidth;
+        }
+        ctx.lineTo(width, height / 2);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      } else {
+        // Smooth idle sine animation using timestamp
+        const speed = timestamp / 200;
+
+        // Primary idle wave
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = gradient;
+        ctx.beginPath();
         for (let x = 0; x < width; x++) {
-          const y = height / 2 + Math.sin(x * 0.05 * freq + speed) * 5;
+          const y = height / 2 + Math.sin(x * 0.1 + speed) * 5;
           if (x === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }
         ctx.stroke();
+
+        // Secondary mirrored idle wave
+        ctx.shadowBlur = 0;
+        ctx.lineWidth = 1;
+        ctx.globalAlpha = 0.15;
+        ctx.strokeStyle = gradient;
+        ctx.beginPath();
+        for (let x = 0; x < width; x++) {
+          const y = height / 2 - Math.sin(x * 0.1 + speed) * 5;
+          if (x === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.globalAlpha = 1;
       }
+
+      // Reset shadow
+      ctx.shadowBlur = 0;
     };
 
-    draw();
+    animationId = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(animationId);
   }, [freqPlaying, naturePlaying]);
 
-  const handleSolfeggio = (hz: number) => {
+  const handleSolfeggio = useCallback((hz: number) => {
     initAudioCtx();
     setMainFreq(hz);
     setLeftFreq(hz);
     setRightFreq(hz + binauralGap);
     if (!freqPlaying) setFreqPlaying(true);
-  };
+  }, [binauralGap, freqPlaying]);
 
-  const adjustMainFreq = (val: number) => {
+  const adjustMainFreq = useCallback((val: number) => {
     initAudioCtx();
     const nextFreq = parseFloat((mainFreq + val).toFixed(1));
     setMainFreq(nextFreq);
     setLeftFreq(nextFreq);
     setRightFreq(nextFreq + binauralGap);
-  };
+  }, [mainFreq, binauralGap]);
 
-  const adjustLeft = (val: number) => {
+  const adjustLeft = useCallback((val: number) => {
     initAudioCtx();
     const nextLeft = parseFloat((leftFreq + val).toFixed(1));
     setLeftFreq(nextLeft);
     setBinauralGap(rightFreq - nextLeft);
-  };
+  }, [leftFreq, rightFreq]);
 
-  const adjustRight = (val: number) => {
+  const adjustRight = useCallback((val: number) => {
     initAudioCtx();
     const nextRight = parseFloat((rightFreq + val).toFixed(1));
     setRightFreq(nextRight);
     setBinauralGap(nextRight - leftFreq);
-  };
+  }, [rightFreq, leftFreq]);
 
-  const toggleFreqPlay = () => {
+  const toggleFreqPlay = useCallback(() => {
     initAudioCtx();
-    setFreqPlaying(!freqPlaying);
-  };
+    setFreqPlaying(prev => !prev);
+  }, []);
 
-  const toggleNaturePlay = () => {
+  const toggleNaturePlay = useCallback(() => {
     initAudioCtx();
-    setNaturePlaying(!naturePlaying);
-  };
+    setNaturePlaying(prev => !prev);
+  }, []);
 
-  const toggleNatureTrack = (key: keyof typeof natureStates) => {
+  const toggleNatureTrack = useCallback((key: keyof typeof natureStates) => {
     initAudioCtx();
     setNatureStates((prev) => ({
       ...prev,
       [key]: { ...prev[key], active: !prev[key].active }
     }));
-  };
+  }, []);
 
-  const updateNatureVol = (key: keyof typeof natureStates, vol: number) => {
+  const updateNatureVol = useCallback((key: keyof typeof natureStates, vol: number) => {
     setNatureStates((prev) => ({
       ...prev,
       [key]: { ...prev[key], vol }
     }));
-  };
+  }, []);
 
   const getIsochronicText = () => {
     if (pulseRate < 4) return 'Delta (0.1 - 4Hz)';
@@ -760,53 +816,60 @@ export default function App() {
     return 'Gamma (30 - 60Hz)';
   };
 
-  // RENDERING OFFLINE WEB AUDIO TO WAV
-  const runOfflineRender = (renderType: 'freq' | 'nature') => {
+  // RENDERING OFFLINE WEB AUDIO (stereo, 10 minutes)
+  const runOfflineRender = (renderType: 'freq' | 'nature', format: 'wav' | 'mp3') => {
     setIsRendering(true);
     setShowExportModal({isOpen: false, type: 'freq'});
 
     const sampleRate = 44100;
-    const duration = 10; // 10 seconds render
-    const offlineCtx = new OfflineAudioContext(1, sampleRate * duration, sampleRate);
+    const duration = 600; // 10 minutes
+    const offlineCtx = new OfflineAudioContext(2, sampleRate * duration, sampleRate);
 
     if (renderType === 'freq') {
       const toneGain = offlineCtx.createGain();
-      toneGain.gain.value = freqVol;
       toneGain.connect(offlineCtx.destination);
 
       if (isBinaural) {
+        // Stereo binaural: left osc panned fully left, right osc panned fully right
+        const panL = offlineCtx.createStereoPanner();
+        panL.pan.value = -1;
+        panL.connect(toneGain);
+
+        const panR = offlineCtx.createStereoPanner();
+        panR.pan.value = 1;
+        panR.connect(toneGain);
+
         const oscL = offlineCtx.createOscillator();
-        const oscR = offlineCtx.createOscillator();
         oscL.type = 'sine';
-        oscR.type = 'sine';
         oscL.frequency.value = leftFreq;
-        oscR.frequency.value = rightFreq;
-        
-        const mixGainL = offlineCtx.createGain();
-        const mixGainR = offlineCtx.createGain();
-        mixGainL.gain.value = 0.5;
-        mixGainR.gain.value = 0.5;
-        
-        oscL.connect(mixGainL);
-        oscR.connect(mixGainR);
-        mixGainL.connect(toneGain);
-        mixGainR.connect(toneGain);
+        oscL.connect(panL);
         oscL.start();
+
+        const oscR = offlineCtx.createOscillator();
+        oscR.type = 'sine';
+        oscR.frequency.value = rightFreq;
+        oscR.connect(panR);
         oscR.start();
+
+        // Set base gain for binaural (each channel gets full volume)
+        toneGain.gain.value = freqVol;
       } else {
         const osc = offlineCtx.createOscillator();
         osc.type = 'sine';
         osc.frequency.value = mainFreq;
         osc.connect(toneGain);
         osc.start();
+        toneGain.gain.value = freqVol;
       }
 
       if (isIsochronic) {
+        // Fix clipping: set base gain to half, LFO swings between 0 and freqVol
+        toneGain.gain.value = freqVol / 2;
         const lfo = offlineCtx.createOscillator();
         lfo.type = 'square';
         lfo.frequency.value = pulseRate;
         const lfoG = offlineCtx.createGain();
-        lfoG.gain.value = freqVol / 2;
+        lfoG.gain.value = freqVol / 2; // swings +/- freqVol/2 around the base
         lfo.connect(lfoG);
         lfoG.connect(toneGain.gain);
         lfo.start();
@@ -840,27 +903,102 @@ export default function App() {
       Object.keys(natureStates).forEach((key) => {
         const state = natureStates[key as keyof typeof natureStates];
         if (state.active) {
-          const { gain, source } = setupProceduralNature(offlineCtx, key);
+          const { gain } = setupProceduralNature(offlineCtx, key);
           gain.gain.value = state.vol;
           gain.connect(master);
-          if (source && 'start' in source) source.start();
         }
       });
     }
 
     offlineCtx.startRendering().then((renderedBuffer) => {
-      const buffer = encodeWAV(renderedBuffer.getChannelData(0), sampleRate);
-      const blob = new Blob([buffer], { type: 'audio/wav' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = renderType === 'freq' ? 'neurosync_frequency.wav' : 'neurosync_nature.wav';
-      link.click();
-      setIsRendering(false);
+      if (format === 'mp3') {
+        encodeMp3(renderedBuffer, renderType);
+      } else {
+        const buffer = encodeWAV(renderedBuffer);
+        const blob = new Blob([buffer], { type: 'audio/wav' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = renderType === 'freq' ? 'neurosync_frequency.wav' : 'neurosync_nature.wav';
+        link.click();
+        URL.revokeObjectURL(url);
+        setIsRendering(false);
+      }
     }).catch(err => {
       console.error(err);
       setIsRendering(false);
     });
+  };
+
+  // Real MP3 encoding using lamejs with chunked processing
+  const encodeMp3 = (renderedBuffer: AudioBuffer, renderType: 'freq' | 'nature') => {
+    const sampleRate = renderedBuffer.sampleRate;
+    const numChannels = renderedBuffer.numberOfChannels;
+    const kbps = 192;
+    const encoder = new lamejs.Mp3Encoder(numChannels, sampleRate, kbps);
+    const mp3Data: Uint8Array[] = [];
+
+    // Convert Float32 [-1,1] to Int16
+    const floatToInt16 = (float32: Float32Array): Int16Array => {
+      const int16 = new Int16Array(float32.length);
+      for (let i = 0; i < float32.length; i++) {
+        const s = Math.max(-1, Math.min(1, float32[i]));
+        int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      return int16;
+    };
+
+    const leftF32 = renderedBuffer.getChannelData(0);
+    const rightF32 = numChannels > 1 ? renderedBuffer.getChannelData(1) : leftF32;
+    const leftInt16 = floatToInt16(leftF32);
+    const rightInt16 = floatToInt16(rightF32);
+
+    const totalSamples = leftInt16.length;
+    const chunkSize = 1152;
+    let offset = 0;
+
+    // Chunked encoding via setTimeout to avoid UI freeze
+    const encodeChunk = () => {
+      const end = Math.min(offset + chunkSize * 50, totalSamples); // 50 chunks per tick
+      while (offset < end) {
+        const remaining = totalSamples - offset;
+        const len = Math.min(chunkSize, remaining);
+        const leftChunk = leftInt16.subarray(offset, offset + len);
+        const rightChunk = rightInt16.subarray(offset, offset + len);
+
+        let mp3buf: Uint8Array;
+        if (numChannels === 2) {
+          mp3buf = encoder.encodeBuffer(leftChunk, rightChunk);
+        } else {
+          mp3buf = encoder.encodeBuffer(leftChunk);
+        }
+        if (mp3buf.length > 0) {
+          mp3Data.push(mp3buf);
+        }
+        offset += len;
+      }
+
+      if (offset < totalSamples) {
+        setTimeout(encodeChunk, 0);
+      } else {
+        // Flush remaining data
+        const flushed: Uint8Array = encoder.flush();
+        if (flushed.length > 0) {
+          mp3Data.push(flushed);
+        }
+
+        const blob = new Blob(mp3Data as BlobPart[], { type: 'audio/mp3' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = renderType === 'freq' ? 'neurosync_frequency.mp3' : 'neurosync_nature.mp3';
+        link.click();
+        URL.revokeObjectURL(url);
+        setIsRendering(false);
+      }
+    };
+
+    encodeChunk();
   };
 
   return (
@@ -884,7 +1022,7 @@ export default function App() {
       {isRendering && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-md z-50 flex flex-col items-center justify-center">
           <div className="w-16 h-16 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin"></div>
-          <h3 className="text-emerald-400 mt-4 font-bold text-lg">Generating HD Audio Studio Track...</h3>
+          <h3 className="text-emerald-400 mt-4 font-bold text-lg">Rendering 10-minute track...</h3>
         </div>
       )}
 
@@ -893,13 +1031,13 @@ export default function App() {
           <div className="bg-neutral-900 border border-white/10 rounded-3xl p-6 w-full max-w-sm shadow-2xl">
             <h3 className="text-lg font-bold mb-4">{t.mp3Popup}</h3>
             <button 
-              onClick={() => runOfflineRender(showExportModal.type)}
+              onClick={() => runOfflineRender(showExportModal.type, 'wav')}
               className="w-full bg-emerald-500 hover:bg-emerald-600 font-bold py-3 rounded-xl mb-3 transition-all cursor-pointer"
             >
               Export as High-Quality WAV
             </button>
             <button 
-              onClick={() => runOfflineRender(showExportModal.type)}
+              onClick={() => runOfflineRender(showExportModal.type, 'mp3')}
               className="w-full bg-white/10 hover:bg-white/20 font-bold py-3 rounded-xl transition-all cursor-pointer"
             >
               Export as Dynamic MP3
@@ -917,14 +1055,14 @@ export default function App() {
       <main className="px-4 max-w-md mx-auto mt-6 flex flex-col gap-6">
 
         {/* SECTION: FREQUENCY LAB */}
-        <section className="bg-neutral-900/50 backdrop-blur-xl border border-purple-500/20 rounded-3xl p-5 shadow-2xl">
+        <section className="bg-neutral-900/50 backdrop-blur-xl border border-purple-500/20 rounded-3xl p-5 shadow-2xl section-enter">
           <div className="flex items-center gap-2 mb-4">
             <div className="w-2 h-2 rounded-full bg-purple-500 shadow-[0_0_8px_#a855f7]" />
             <h2 className="text-lg font-bold text-purple-400">{t.frequencyLab}</h2>
           </div>
 
           {/* VISUALIZER SCREEN */}
-          <div className="mb-5 bg-black/80 rounded-2xl p-2 border border-emerald-500/30 h-24 flex items-center justify-center relative overflow-hidden shadow-[inset_0_0_15px_rgba(0,0,0,0.5)]">
+          <div className="mb-5 bg-black/80 rounded-2xl p-2 border border-emerald-500/30 h-32 flex items-center justify-center relative overflow-hidden shadow-[inset_0_0_15px_rgba(0,0,0,0.5)]">
             <canvas ref={canvasRef} className="absolute inset-0 w-full h-full" />
             <div className="absolute top-1 left-2 text-[10px] text-emerald-400/50 uppercase font-mono tracking-wider">{t.scopeLabel}</div>
           </div>
@@ -963,7 +1101,7 @@ export default function App() {
               type="range" min="0" max="1" step="0.01" 
               value={freqVol} 
               onChange={(e) => setFreqVol(parseFloat(e.target.value))} 
-              className="w-full accent-emerald-500 h-1.5 bg-neutral-800 rounded-lg cursor-pointer"
+              className="w-full accent-emerald-500 h-2 bg-neutral-800 rounded-lg cursor-pointer"
             />
           </div>
 
@@ -985,7 +1123,7 @@ export default function App() {
                   </div>
                   <div className="flex items-center gap-2">
                     <button onClick={() => adjustLeft(-0.1)} className="bg-white/10 h-8 w-8 flex items-center justify-center font-bold text-lg rounded-lg border border-white/10 cursor-pointer">-</button>
-                    <input type="range" min="20" max="1000" step="0.1" value={leftFreq} onChange={(e) => { initAudioCtx(); setLeftFreq(parseFloat(e.target.value)); setBinauralGap(rightFreq - parseFloat(e.target.value)); }} className="w-full accent-emerald-500 h-1 bg-neutral-800 rounded-lg cursor-pointer" />
+                    <input type="range" min="20" max="1000" step="0.1" value={leftFreq} onChange={(e) => { initAudioCtx(); setLeftFreq(parseFloat(e.target.value)); setBinauralGap(rightFreq - parseFloat(e.target.value)); }} className="w-full accent-emerald-500 h-2 bg-neutral-800 rounded-lg cursor-pointer" />
                     <button onClick={() => adjustLeft(0.1)} className="bg-white/10 h-8 w-8 flex items-center justify-center font-bold text-lg rounded-lg border border-white/10 cursor-pointer">+</button>
                   </div>
                 </div>
@@ -996,7 +1134,7 @@ export default function App() {
                   </div>
                   <div className="flex items-center gap-2">
                     <button onClick={() => adjustRight(-0.1)} className="bg-white/10 h-8 w-8 flex items-center justify-center font-bold text-lg rounded-lg border border-white/10 cursor-pointer">-</button>
-                    <input type="range" min="20" max="1000" step="0.1" value={rightFreq} onChange={(e) => { initAudioCtx(); setRightFreq(parseFloat(e.target.value)); setBinauralGap(parseFloat(e.target.value) - leftFreq); }} className="w-full accent-emerald-500 h-1 bg-neutral-800 rounded-lg cursor-pointer" />
+                    <input type="range" min="20" max="1000" step="0.1" value={rightFreq} onChange={(e) => { initAudioCtx(); setRightFreq(parseFloat(e.target.value)); setBinauralGap(parseFloat(e.target.value) - leftFreq); }} className="w-full accent-emerald-500 h-2 bg-neutral-800 rounded-lg cursor-pointer" />
                     <button onClick={() => adjustRight(0.1)} className="bg-white/10 h-8 w-8 flex items-center justify-center font-bold text-lg rounded-lg border border-white/10 cursor-pointer">+</button>
                   </div>
                 </div>
@@ -1024,7 +1162,7 @@ export default function App() {
                   type="range" min="0.1" max="60" step="0.1" 
                   value={pulseRate} 
                   onChange={(e) => setPulseRate(parseFloat(e.target.value))} 
-                  className="w-full accent-emerald-500 h-1.5 bg-neutral-800 rounded-lg cursor-pointer"
+                  className="w-full accent-emerald-500 h-2 bg-neutral-800 rounded-lg cursor-pointer"
                 />
                 <div className="mt-2 text-center text-xs text-emerald-400 font-bold bg-emerald-500/10 py-1 rounded-lg">
                   {getIsochronicText()}
@@ -1035,7 +1173,7 @@ export default function App() {
         </section>
 
         {/* SECTION: SOLFEGGIO PRESETS */}
-        <section className="bg-neutral-900/50 backdrop-blur-xl border border-white/10 rounded-3xl p-5 shadow-2xl">
+        <section className="bg-neutral-900/50 backdrop-blur-xl border border-white/10 rounded-3xl p-5 shadow-2xl section-enter">
           <div className="flex items-center gap-2 mb-4">
             <div className="w-2 h-2 rounded-full bg-sky-500" />
             <h2 className="text-sm font-bold text-neutral-200">{t.solfeggio}</h2>
@@ -1055,7 +1193,7 @@ export default function App() {
         </section>
 
         {/* SECTION: NOISE & NATURE MIXER */}
-        <section className="bg-neutral-900/50 backdrop-blur-xl border border-orange-500/20 rounded-3xl p-5 shadow-2xl">
+        <section className="bg-neutral-900/50 backdrop-blur-xl border border-orange-500/20 rounded-3xl p-5 shadow-2xl section-enter">
           <div className="flex items-center gap-2 mb-4">
             <div className="w-2 h-2 rounded-full bg-orange-500 shadow-[0_0_8px_#f97316]" />
             <h2 className="text-lg font-bold text-orange-400">{t.noiseNatureMixer}</h2>
@@ -1077,7 +1215,7 @@ export default function App() {
                     setNoiseVol(prev => ({ ...prev, [type]: parseFloat(e.target.value) }));
                     if (!naturePlaying) setNaturePlaying(true);
                   }} 
-                  className="w-full accent-emerald-500 h-1.5 bg-neutral-800 rounded-lg cursor-pointer"
+                  className="w-full accent-emerald-500 h-2 bg-neutral-800 rounded-lg cursor-pointer"
                 />
               </div>
             ))}
@@ -1105,7 +1243,7 @@ export default function App() {
                         type="range" min="0" max="1" step="0.01" 
                         value={state.vol} 
                         onChange={(e) => updateNatureVol(key as keyof typeof natureStates, parseFloat(e.target.value))} 
-                        className="w-full accent-emerald-500 h-1 bg-neutral-800 rounded-lg cursor-pointer"
+                        className="w-full accent-emerald-500 h-2 bg-neutral-800 rounded-lg cursor-pointer"
                       />
                     </div>
                   )}
@@ -1116,7 +1254,7 @@ export default function App() {
         </section>
 
         {/* SECTION: MASTER AND DOWNLOAD SYSTEMS */}
-        <section className="bg-neutral-900/50 backdrop-blur-xl border border-emerald-500/20 rounded-3xl p-5 mb-10 shadow-2xl">
+        <section className="bg-neutral-900/50 backdrop-blur-xl border border-emerald-500/20 rounded-3xl p-5 mb-10 shadow-2xl section-enter">
           <div className="flex items-center gap-2 mb-4">
             <div className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#10b981]" />
             <h2 className="text-lg font-bold text-emerald-400">{t.masterSys}</h2>
