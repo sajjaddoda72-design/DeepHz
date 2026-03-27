@@ -6,6 +6,36 @@ import lamejs from 'lamejs';
 // PROCEDURAL AUDIO ENGINE (STANDALONE FUNCTIONS FOR RUNTIME & OFFLINE)
 // ====================================================================
 
+// Nature sound types that have local MP3 files bundled in /sounds/
+const NATURE_SOUND_FILES: Record<string, string> = {
+  ocean: '/sounds/ocean.mp3',
+  rain: '/sounds/rain.mp3',
+  fire: '/sounds/fire.mp3',
+  thunder: '/sounds/thunder.mp3',
+  forest: '/sounds/forest.mp3',
+};
+
+// Load and decode a local MP3 file into an AudioBuffer
+const loadSoundFile = async (
+  ctx: AudioContext | OfflineAudioContext,
+  url: string
+): Promise<AudioBuffer> => {
+  const response = await fetch(url);
+  const arrayBuffer = await response.arrayBuffer();
+  return ctx.decodeAudioData(arrayBuffer);
+};
+
+// Create a looping AudioBufferSourceNode from a decoded AudioBuffer
+const createBufferSource = (
+  ctx: AudioContext | OfflineAudioContext,
+  buffer: AudioBuffer
+): AudioBufferSourceNode => {
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.loop = true;
+  return source;
+};
+
 // White noise processor
 const createWhiteNoise = (ctx: AudioContext | OfflineAudioContext) => {
   const bufferSize = ctx.sampleRate * 2;
@@ -247,6 +277,15 @@ const setupProceduralNature = (ctx: AudioContext | OfflineAudioContext, type: st
       filter.connect(gain);
       break;
     }
+    case 'thunder': {
+      source = createBrownNoise(ctx);
+      filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 200;
+      source.connect(filter);
+      filter.connect(gain);
+      break;
+    }
   }
 
   if (source && 'start' in source) source.start();
@@ -364,6 +403,7 @@ const translations = {
     bowl: 'Tibetan Bowl',
     heart: 'Calm Heartbeat',
     ocean: 'Ocean Waves',
+    thunder: 'Distant Thunder',
     scopeLabel: 'Live Audio Scope',
   },
   ar: {
@@ -401,6 +441,7 @@ const translations = {
     bowl: 'وعاء تبتي',
     heart: 'ضربات قلب هادئة',
     ocean: 'أمواج المحيط',
+    thunder: 'رعد بعيد',
     scopeLabel: 'النطاق الحي',
   }
 };
@@ -445,12 +486,26 @@ export default function App() {
     bowl: { active: false, vol: 0.5 },
     heart: { active: false, vol: 0.5 },
     ocean: { active: false, vol: 0.5 },
+    thunder: { active: false, vol: 0.5 },
   });
 
   const [freqPlaying, setFreqPlaying] = useState(false);
   const [naturePlaying, setNaturePlaying] = useState(false);
   const [isRendering, setIsRendering] = useState(false);
   const [showExportModal, setShowExportModal] = useState<{type: 'freq' | 'nature', isOpen: boolean}>({type: 'freq', isOpen: false});
+  const [isOnline, setIsOnline] = useState(navigator.onLine);
+
+  // Track online/offline status
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   // AUDIO GRAPH REFS
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -474,6 +529,7 @@ export default function App() {
   // Nature Nodes
   const natureNodesRef = useRef<Record<string, any>>({});
   const natureMasterGainRef = useRef<GainNode | null>(null);
+  const soundBuffersRef = useRef<Record<string, AudioBuffer>>({});
 
   const initAudioCtx = () => {
     if (audioCtxRef.current) return;
@@ -635,13 +691,51 @@ export default function App() {
 
       // Lazy-init: create the nature node only when first activated
       if (state.active && !node && audioCtxRef.current && natureMasterGainRef.current) {
-        const { gain, source, filter, lfo } = setupProceduralNature(audioCtxRef.current, key);
-        gain.connect(natureMasterGainRef.current);
-        natureNodesRef.current[key] = { gain, source, filter, lfo };
-        node = natureNodesRef.current[key];
+        const ctx = audioCtxRef.current;
+        const masterGain = natureMasterGainRef.current;
+        const soundFile = NATURE_SOUND_FILES[key];
+
+        if (soundFile && !soundBuffersRef.current[key]) {
+          // Load local MP3 file, decode to AudioBuffer, then wire up
+          const gain = ctx.createGain();
+          gain.gain.value = state.vol;
+          gain.connect(masterGain);
+          natureNodesRef.current[key] = { gain, source: null, filter: null, lfo: null, loading: true };
+
+          loadSoundFile(ctx, soundFile)
+            .then((audioBuffer) => {
+              soundBuffersRef.current[key] = audioBuffer;
+              const source = createBufferSource(ctx, audioBuffer);
+              source.connect(gain);
+              source.start();
+              natureNodesRef.current[key] = { gain, source, filter: null, lfo: null };
+            })
+            .catch((err) => {
+              console.warn(`Failed to load ${soundFile}, using procedural:`, err);
+              const result = setupProceduralNature(ctx, key);
+              result.gain.connect(masterGain);
+              natureNodesRef.current[key] = result;
+              natureNodesRef.current[key].gain.gain.value = state.vol;
+            });
+          return;
+        } else if (soundFile && soundBuffersRef.current[key]) {
+          const gain = ctx.createGain();
+          gain.gain.value = state.vol;
+          gain.connect(masterGain);
+          const source = createBufferSource(ctx, soundBuffersRef.current[key]);
+          source.connect(gain);
+          source.start();
+          natureNodesRef.current[key] = { gain, source, filter: null, lfo: null };
+          node = natureNodesRef.current[key];
+        } else {
+          const result = setupProceduralNature(ctx, key);
+          result.gain.connect(masterGain);
+          natureNodesRef.current[key] = result;
+          node = natureNodesRef.current[key];
+        }
       }
 
-      if (node && node.gain) {
+      if (node && node.gain && !node.loading) {
         node.gain.gain.value = state.active ? state.vol : 0;
       }
     });
@@ -903,9 +997,26 @@ export default function App() {
       Object.keys(natureStates).forEach((key) => {
         const state = natureStates[key as keyof typeof natureStates];
         if (state.active) {
-          const { gain } = setupProceduralNature(offlineCtx, key);
-          gain.gain.value = state.vol;
-          gain.connect(master);
+          const cachedBuffer = soundBuffersRef.current[key];
+          if (cachedBuffer) {
+            const numCh = cachedBuffer.numberOfChannels;
+            const offBuf = offlineCtx.createBuffer(numCh, cachedBuffer.length, cachedBuffer.sampleRate);
+            for (let ch = 0; ch < numCh; ch++) {
+              offBuf.copyToChannel(cachedBuffer.getChannelData(ch), ch);
+            }
+            const src = offlineCtx.createBufferSource();
+            src.buffer = offBuf;
+            src.loop = true;
+            const g = offlineCtx.createGain();
+            g.gain.value = state.vol;
+            src.connect(g);
+            g.connect(master);
+            src.start();
+          } else {
+            const { gain } = setupProceduralNature(offlineCtx, key);
+            gain.gain.value = state.vol;
+            gain.connect(master);
+          }
         }
       });
     }
@@ -1009,6 +1120,9 @@ export default function App() {
         <div className="flex items-center gap-2">
           <div className="w-3 h-3 bg-emerald-400 rounded-full animate-pulse shadow-[0_0_10px_#10b981]" />
           <h1 className="text-xl font-bold tracking-wider text-emerald-400">NEUROSYNC</h1>
+          <span className={`text-[9px] font-mono px-1.5 py-0.5 rounded-full border ${isOnline ? 'text-emerald-400/70 border-emerald-500/30 bg-emerald-500/10' : 'text-amber-400/70 border-amber-500/30 bg-amber-500/10'}`}>
+            {isOnline ? 'Online' : 'Offline'}
+          </span>
         </div>
 
         <button 
