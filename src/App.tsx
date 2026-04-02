@@ -374,10 +374,6 @@ const translations = {
     noiseNatureMixer: 'Noise & Nature Mixer',
     mainFreq: 'Main Frequency',
     freqVol: 'Frequency Volume',
-    binauralSys: 'Intelligent Binaural System',
-    binauralToggle: 'Split Stereo / Binaural',
-    leftEar: 'Left Ear (Hz)',
-    rightEar: 'Right Ear (Hz)',
     isochronicPulse: 'Isochronic Pulse Intelligence',
     activatePulse: 'Activate Isochronic Pulse',
     pulseRate: 'Pulse Rate (Hz)',
@@ -412,10 +408,6 @@ const translations = {
     noiseNatureMixer: 'خلاط الضوضاء والطبيعة',
     mainFreq: 'التردد الأساسي',
     freqVol: 'حجم صوت التردد',
-    binauralSys: 'نظام النبضات الثنائية الذكي',
-    binauralToggle: 'تفعيل التردد الثنائي (بينورال)',
-    leftEar: 'الأذن اليسرى (هرتز)',
-    rightEar: 'الأذن اليمنى (هرتز)',
     isochronicPulse: 'النبض الأيزوكروني الذكي',
     activatePulse: 'تفعيل النبض الأيزوكروني',
     pulseRate: 'معدل النبض (هرتز)',
@@ -465,10 +457,6 @@ export default function App() {
   // Frequency Lab States
   const [mainFreq, setMainFreq] = useState(440.0);
   const [freqVol, setFreqVol] = useState(0.8);
-  const [isBinaural, setIsBinaural] = useState(false);
-  const [binauralGap, setBinauralGap] = useState(8.0); // Derived Gap
-  const [leftFreq, setLeftFreq] = useState(440.0);
-  const [rightFreq, setRightFreq] = useState(448.0);
   
   const [isIsochronic, setIsIsochronic] = useState(false);
   const [pulseRate, setPulseRate] = useState(10.0); // 10Hz Alpha
@@ -515,8 +503,6 @@ export default function App() {
   // Freq Nodes
   const leftOscRef = useRef<OscillatorNode | null>(null);
   const rightOscRef = useRef<OscillatorNode | null>(null);
-  const leftPannerRef = useRef<StereoPannerNode | null>(null);
-  const rightPannerRef = useRef<StereoPannerNode | null>(null);
   const freqMainGainRef = useRef<GainNode | null>(null);
   const isochronicLfoRef = useRef<OscillatorNode | null>(null);
   const isochronicLfoGainRef = useRef<GainNode | null>(null);
@@ -547,16 +533,6 @@ export default function App() {
     freqGain.gain.value = 0; // Starts muted
     freqGain.connect(analyser);
     freqMainGainRef.current = freqGain;
-
-    const lGain = ctx.createStereoPanner();
-    lGain.pan.value = -1;
-    lGain.connect(freqGain);
-    leftPannerRef.current = lGain;
-
-    const rGain = ctx.createStereoPanner();
-    rGain.pan.value = 1;
-    rGain.connect(freqGain);
-    rightPannerRef.current = rGain;
 
     // Isochronic LFO (Modulates freqGain.gain)
     const lfo = ctx.createOscillator();
@@ -632,32 +608,18 @@ export default function App() {
       if (rightOscRef.current) { rightOscRef.current.stop(); rightOscRef.current = null; }
 
       const ctx = audioCtxRef.current;
-      const oL = ctx.createOscillator();
-      const oR = ctx.createOscillator();
-      oL.type = 'sine';
-      oR.type = 'sine';
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = mainFreq;
 
-      if (isBinaural) {
-        oL.frequency.value = leftFreq;
-        oR.frequency.value = rightFreq;
-      } else {
-        oL.frequency.value = mainFreq;
-        oR.frequency.value = mainFreq;
-      }
-
-      if (leftPannerRef.current) oL.connect(leftPannerRef.current);
-      if (rightPannerRef.current) oR.connect(rightPannerRef.current);
-
-      oL.start();
-      oR.start();
-
-      leftOscRef.current = oL;
-      rightOscRef.current = oR;
+      if (freqMainGainRef.current) osc.connect(freqMainGainRef.current);
+      osc.start();
+      leftOscRef.current = osc;
     } else {
       if (leftOscRef.current) { leftOscRef.current.stop(); leftOscRef.current = null; }
       if (rightOscRef.current) { rightOscRef.current.stop(); rightOscRef.current = null; }
     }
-  }, [freqPlaying, mainFreq, leftFreq, rightFreq, isBinaural, freqVol]);
+  }, [freqPlaying, mainFreq, freqVol]);
 
   // Sync Isochronic Pulse
   useEffect(() => {
@@ -742,7 +704,7 @@ export default function App() {
 
   }, [naturePlaying, noiseVol, natureStates]);
 
-  // Visualizer Animation Loop (enhanced with gradient, glow, mirrored wave)
+  // Visualizer Animation Loop (smooth quadratic curves, gradient, glow)
   useEffect(() => {
     let animationId: number;
     const canvas = canvasRef.current;
@@ -758,7 +720,7 @@ export default function App() {
       const width = canvas.width = canvas.clientWidth;
       const height = canvas.height = canvas.clientHeight;
 
-      ctx.fillStyle = 'rgba(10, 10, 15, 0.4)';
+      ctx.fillStyle = 'rgba(10, 10, 15, 0.35)';
       ctx.fillRect(0, 0, width, height);
 
       // Create gradient stroke
@@ -769,71 +731,90 @@ export default function App() {
 
       // Glow effect
       ctx.shadowColor = '#10b981';
-      ctx.shadowBlur = 8;
+      ctx.shadowBlur = 10;
 
       if (masterAnalyserRef.current && (freqPlaying || naturePlaying)) {
         masterAnalyserRef.current.getByteTimeDomainData(dataArray);
         const bufferLength = masterAnalyserRef.current.frequencyBinCount;
-        const sliceWidth = width / bufferLength;
+        // Downsample for smoother curves
+        const step = Math.max(1, Math.floor(bufferLength / 128));
+        const points: { x: number; y: number }[] = [];
+        for (let i = 0; i < bufferLength; i += step) {
+          const v = dataArray[i] / 128.0;
+          const x = (i / bufferLength) * width;
+          const y = (v * height) / 2;
+          points.push({ x, y });
+        }
+        points.push({ x: width, y: height / 2 });
 
-        // Primary waveform
+        // Primary waveform with quadratic curves
         ctx.lineWidth = 2.5;
         ctx.strokeStyle = gradient;
         ctx.beginPath();
-        let x = 0;
-        for (let i = 0; i < bufferLength; i++) {
-          const v = dataArray[i] / 128.0;
-          const y = (v * height) / 2;
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-          x += sliceWidth;
+        ctx.moveTo(points[0].x, points[0].y);
+        for (let i = 1; i < points.length - 1; i++) {
+          const cpx = (points[i].x + points[i + 1].x) / 2;
+          const cpy = (points[i].y + points[i + 1].y) / 2;
+          ctx.quadraticCurveTo(points[i].x, points[i].y, cpx, cpy);
         }
-        ctx.lineTo(width, height / 2);
+        const last = points[points.length - 1];
+        ctx.lineTo(last.x, last.y);
         ctx.stroke();
 
-        // Secondary mirrored wave (faint, below center)
+        // Secondary mirrored wave (faint)
         ctx.shadowBlur = 0;
         ctx.lineWidth = 1;
-        ctx.globalAlpha = 0.2;
+        ctx.globalAlpha = 0.15;
         ctx.strokeStyle = gradient;
         ctx.beginPath();
-        x = 0;
-        for (let i = 0; i < bufferLength; i++) {
-          const v = dataArray[i] / 128.0;
-          const deviation = (v * height) / 2 - height / 2;
-          const y = height / 2 - deviation; // mirror
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-          x += sliceWidth;
+        const mirrorY = (y: number) => height - y;
+        ctx.moveTo(points[0].x, mirrorY(points[0].y));
+        for (let i = 1; i < points.length - 1; i++) {
+          const cpx = (points[i].x + points[i + 1].x) / 2;
+          const cpy = (mirrorY(points[i].y) + mirrorY(points[i + 1].y)) / 2;
+          ctx.quadraticCurveTo(points[i].x, mirrorY(points[i].y), cpx, cpy);
         }
-        ctx.lineTo(width, height / 2);
+        ctx.lineTo(last.x, mirrorY(last.y));
         ctx.stroke();
         ctx.globalAlpha = 1;
       } else {
         // Smooth idle sine animation using timestamp
-        const speed = timestamp / 200;
+        const speed = timestamp / 300;
+        const step = 3;
 
         // Primary idle wave
-        ctx.lineWidth = 2.5;
+        ctx.lineWidth = 2;
         ctx.strokeStyle = gradient;
         ctx.beginPath();
-        for (let x = 0; x < width; x++) {
-          const y = height / 2 + Math.sin(x * 0.1 + speed) * 5;
+        for (let x = 0; x <= width; x += step) {
+          const y = height / 2 + Math.sin(x * 0.04 + speed) * 6 + Math.sin(x * 0.02 + speed * 0.7) * 3;
           if (x === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
+          else {
+            const prevX = x - step;
+            const prevY = height / 2 + Math.sin(prevX * 0.04 + speed) * 6 + Math.sin(prevX * 0.02 + speed * 0.7) * 3;
+            const cpx = (prevX + x) / 2;
+            const cpy = (prevY + y) / 2;
+            ctx.quadraticCurveTo(prevX, prevY, cpx, cpy);
+          }
         }
         ctx.stroke();
 
         // Secondary mirrored idle wave
         ctx.shadowBlur = 0;
         ctx.lineWidth = 1;
-        ctx.globalAlpha = 0.15;
+        ctx.globalAlpha = 0.12;
         ctx.strokeStyle = gradient;
         ctx.beginPath();
-        for (let x = 0; x < width; x++) {
-          const y = height / 2 - Math.sin(x * 0.1 + speed) * 5;
+        for (let x = 0; x <= width; x += step) {
+          const y = height / 2 - Math.sin(x * 0.04 + speed) * 6 - Math.sin(x * 0.02 + speed * 0.7) * 3;
           if (x === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
+          else {
+            const prevX = x - step;
+            const prevY = height / 2 - Math.sin(prevX * 0.04 + speed) * 6 - Math.sin(prevX * 0.02 + speed * 0.7) * 3;
+            const cpx = (prevX + x) / 2;
+            const cpy = (prevY + y) / 2;
+            ctx.quadraticCurveTo(prevX, prevY, cpx, cpy);
+          }
         }
         ctx.stroke();
         ctx.globalAlpha = 1;
@@ -850,32 +831,14 @@ export default function App() {
   const handleSolfeggio = useCallback((hz: number) => {
     initAudioCtx();
     setMainFreq(hz);
-    setLeftFreq(hz);
-    setRightFreq(hz + binauralGap);
     if (!freqPlaying) setFreqPlaying(true);
-  }, [binauralGap, freqPlaying]);
+  }, [freqPlaying]);
 
   const adjustMainFreq = useCallback((val: number) => {
     initAudioCtx();
     const nextFreq = parseFloat((mainFreq + val).toFixed(1));
     setMainFreq(nextFreq);
-    setLeftFreq(nextFreq);
-    setRightFreq(nextFreq + binauralGap);
-  }, [mainFreq, binauralGap]);
-
-  const adjustLeft = useCallback((val: number) => {
-    initAudioCtx();
-    const nextLeft = parseFloat((leftFreq + val).toFixed(1));
-    setLeftFreq(nextLeft);
-    setBinauralGap(rightFreq - nextLeft);
-  }, [leftFreq, rightFreq]);
-
-  const adjustRight = useCallback((val: number) => {
-    initAudioCtx();
-    const nextRight = parseFloat((rightFreq + val).toFixed(1));
-    setRightFreq(nextRight);
-    setBinauralGap(nextRight - leftFreq);
-  }, [rightFreq, leftFreq]);
+  }, [mainFreq]);
 
   const toggleFreqPlay = useCallback(() => {
     initAudioCtx();
@@ -923,38 +886,12 @@ export default function App() {
       const toneGain = offlineCtx.createGain();
       toneGain.connect(offlineCtx.destination);
 
-      if (isBinaural) {
-        // Stereo binaural: left osc panned fully left, right osc panned fully right
-        const panL = offlineCtx.createStereoPanner();
-        panL.pan.value = -1;
-        panL.connect(toneGain);
-
-        const panR = offlineCtx.createStereoPanner();
-        panR.pan.value = 1;
-        panR.connect(toneGain);
-
-        const oscL = offlineCtx.createOscillator();
-        oscL.type = 'sine';
-        oscL.frequency.value = leftFreq;
-        oscL.connect(panL);
-        oscL.start();
-
-        const oscR = offlineCtx.createOscillator();
-        oscR.type = 'sine';
-        oscR.frequency.value = rightFreq;
-        oscR.connect(panR);
-        oscR.start();
-
-        // Set base gain for binaural (each channel gets full volume)
-        toneGain.gain.value = freqVol;
-      } else {
-        const osc = offlineCtx.createOscillator();
-        osc.type = 'sine';
-        osc.frequency.value = mainFreq;
-        osc.connect(toneGain);
-        osc.start();
-        toneGain.gain.value = freqVol;
-      }
+      const osc = offlineCtx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = mainFreq;
+      osc.connect(toneGain);
+      osc.start();
+      toneGain.gain.value = freqVol;
 
       if (isIsochronic) {
         // Fix clipping: set base gain to half, LFO swings between 0 and freqVol
@@ -1196,10 +1133,8 @@ export default function App() {
                   initAudioCtx();
                   const val = parseFloat(e.target.value);
                   setMainFreq(val);
-                  setLeftFreq(val);
-                  setRightFreq(val + binauralGap);
                 }} 
-                className="w-full accent-emerald-500 h-2 bg-neutral-800 rounded-lg cursor-pointer"
+                className="w-full h-7 bg-transparent rounded-lg cursor-pointer"
               />
               <button onClick={() => adjustMainFreq(0.1)} className="bg-white/10 h-10 w-10 flex items-center justify-center font-bold text-xl rounded-xl border border-white/20 active:scale-95 transition-transform cursor-pointer">+</button>
             </div>
@@ -1215,46 +1150,8 @@ export default function App() {
               type="range" min="0" max="1" step="0.01" 
               value={freqVol} 
               onChange={(e) => setFreqVol(parseFloat(e.target.value))} 
-              className="w-full accent-emerald-500 h-2 bg-neutral-800 rounded-lg cursor-pointer"
+              className="w-full h-7 bg-transparent rounded-lg cursor-pointer"
             />
-          </div>
-
-          {/* BINAURAL LAB */}
-          <div className="border-t border-white/10 pt-4 mb-4">
-            <div className="flex justify-between items-center mb-3">
-              <span className="text-sm font-bold text-white">{t.binauralSys}</span>
-              <div className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${isBinaural ? 'bg-emerald-500' : 'bg-neutral-800'}`} onClick={() => setIsBinaural(!isBinaural)}>
-                <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${isBinaural ? 'translate-x-6' : 'translate-x-1'}`} />
-              </div>
-            </div>
-
-            {isBinaural && (
-              <div className="flex flex-col gap-4 bg-black/30 p-3 rounded-2xl animate-fade-in">
-                <div>
-                  <div className="flex justify-between items-center mb-1">
-                    <span className="text-xs text-neutral-400">{t.leftEar}</span>
-                    <span className="text-xs text-emerald-400 font-mono">{leftFreq.toFixed(1)}Hz</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button onClick={() => adjustLeft(-0.1)} className="bg-white/10 h-8 w-8 flex items-center justify-center font-bold text-lg rounded-lg border border-white/10 cursor-pointer">-</button>
-                    <input type="range" min="20" max="1000" step="0.1" value={leftFreq} onChange={(e) => { initAudioCtx(); setLeftFreq(parseFloat(e.target.value)); setBinauralGap(rightFreq - parseFloat(e.target.value)); }} className="w-full accent-emerald-500 h-2 bg-neutral-800 rounded-lg cursor-pointer" />
-                    <button onClick={() => adjustLeft(0.1)} className="bg-white/10 h-8 w-8 flex items-center justify-center font-bold text-lg rounded-lg border border-white/10 cursor-pointer">+</button>
-                  </div>
-                </div>
-                <div>
-                  <div className="flex justify-between items-center mb-1">
-                    <span className="text-xs text-neutral-400">{t.rightEar}</span>
-                    <span className="text-xs text-emerald-400 font-mono">{rightFreq.toFixed(1)}Hz</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button onClick={() => adjustRight(-0.1)} className="bg-white/10 h-8 w-8 flex items-center justify-center font-bold text-lg rounded-lg border border-white/10 cursor-pointer">-</button>
-                    <input type="range" min="20" max="1000" step="0.1" value={rightFreq} onChange={(e) => { initAudioCtx(); setRightFreq(parseFloat(e.target.value)); setBinauralGap(parseFloat(e.target.value) - leftFreq); }} className="w-full accent-emerald-500 h-2 bg-neutral-800 rounded-lg cursor-pointer" />
-                    <button onClick={() => adjustRight(0.1)} className="bg-white/10 h-8 w-8 flex items-center justify-center font-bold text-lg rounded-lg border border-white/10 cursor-pointer">+</button>
-                  </div>
-                </div>
-                <div className="text-center text-xs text-emerald-400 font-bold bg-emerald-500/10 py-1 rounded-lg">Gap: {Math.abs(rightFreq - leftFreq).toFixed(1)}Hz</div>
-              </div>
-            )}
           </div>
 
           {/* ISOCHRONIC LAB */}
@@ -1276,7 +1173,7 @@ export default function App() {
                   type="range" min="0.1" max="60" step="0.1" 
                   value={pulseRate} 
                   onChange={(e) => setPulseRate(parseFloat(e.target.value))} 
-                  className="w-full accent-emerald-500 h-2 bg-neutral-800 rounded-lg cursor-pointer"
+                  className="w-full h-7 bg-transparent rounded-lg cursor-pointer"
                 />
                 <div className="mt-2 text-center text-xs text-emerald-400 font-bold bg-emerald-500/10 py-1 rounded-lg">
                   {getIsochronicText()}
@@ -1329,7 +1226,7 @@ export default function App() {
                     setNoiseVol(prev => ({ ...prev, [type]: parseFloat(e.target.value) }));
                     if (!naturePlaying) setNaturePlaying(true);
                   }} 
-                  className="w-full accent-emerald-500 h-2 bg-neutral-800 rounded-lg cursor-pointer"
+                  className="w-full h-7 bg-transparent rounded-lg cursor-pointer"
                 />
               </div>
             ))}
@@ -1357,7 +1254,7 @@ export default function App() {
                         type="range" min="0" max="1" step="0.01" 
                         value={state.vol} 
                         onChange={(e) => updateNatureVol(key as keyof typeof natureStates, parseFloat(e.target.value))} 
-                        className="w-full accent-emerald-500 h-2 bg-neutral-800 rounded-lg cursor-pointer"
+                        className="w-full h-7 bg-transparent rounded-lg cursor-pointer"
                       />
                     </div>
                   )}
