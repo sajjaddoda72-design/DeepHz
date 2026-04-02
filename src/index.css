@@ -27,27 +27,89 @@ button {
   will-change: transform;
 }
 
-/* Custom range slider styling for mobile */
-input[type="range"]::-webkit-slider-thumb {
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
+/* ============================================
+   Custom Range Slider — modern emerald theme
+   ============================================ */
+
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
   cursor: pointer;
+  height: 28px;
+  touch-action: manipulation;
 }
 
+/* --- Track (Webkit: Chrome, Safari, Edge) --- */
 input[type="range"]::-webkit-slider-runnable-track {
   height: 6px;
-  border-radius: 9px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    rgba(16, 185, 129, 0.25),
+    rgba(16, 185, 129, 0.10)
+  );
+  border: 1px solid rgba(255, 255, 255, 0.06);
 }
 
-input[type="range"]::-moz-range-thumb {
-  width: 22px;
-  height: 22px;
+/* --- Thumb (Webkit) --- */
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 20px;
+  height: 20px;
   border-radius: 50%;
-  cursor: pointer;
+  background: radial-gradient(circle at 40% 35%, #6ee7b7, #10b981 70%);
+  border: 2px solid rgba(255, 255, 255, 0.15);
+  box-shadow:
+    0 0 8px rgba(16, 185, 129, 0.5),
+    0 1px 3px rgba(0, 0, 0, 0.4);
+  margin-top: -7px;
+  transition: box-shadow 0.15s ease, transform 0.15s ease;
 }
 
+input[type="range"]:active::-webkit-slider-thumb {
+  transform: scale(1.15);
+  box-shadow:
+    0 0 14px rgba(16, 185, 129, 0.7),
+    0 1px 4px rgba(0, 0, 0, 0.5);
+}
+
+/* --- Track (Firefox) --- */
 input[type="range"]::-moz-range-track {
   height: 6px;
-  border-radius: 9px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    rgba(16, 185, 129, 0.25),
+    rgba(16, 185, 129, 0.10)
+  );
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+/* --- Thumb (Firefox) --- */
+input[type="range"]::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 40% 35%, #6ee7b7, #10b981 70%);
+  border: 2px solid rgba(255, 255, 255, 0.15);
+  box-shadow:
+    0 0 8px rgba(16, 185, 129, 0.5),
+    0 1px 3px rgba(0, 0, 0, 0.4);
+  transition: box-shadow 0.15s ease, transform 0.15s ease;
+}
+
+input[type="range"]:active::-moz-range-thumb {
+  transform: scale(1.15);
+  box-shadow:
+    0 0 14px rgba(16, 185, 129, 0.7),
+    0 1px 4px rgba(0, 0, 0, 0.5);
+}
+
+/* Firefox filled portion */
+input[type="range"]::-moz-range-progress {
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(to right, #10b981, #6ee7b7);
 }
